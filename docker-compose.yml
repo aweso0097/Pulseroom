@@ -1,0 +1,40 @@
+# PulseRoom local infrastructure
+# Usage:  docker compose up -d      -> start Mongo + Redis in the background
+#         docker compose ps         -> check health
+#         docker compose down       -> stop (data is kept in named volumes)
+#         docker compose down -v    -> stop AND wipe data
+
+services:
+  mongo:
+    image: mongo:7
+    container_name: pulseroom-mongo
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: pulseroom-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    # --appendonly yes: persist data to disk so a container restart doesn't wipe Redis
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  mongo_data:
+  redis_data:
