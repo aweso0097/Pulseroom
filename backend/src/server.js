@@ -3,6 +3,7 @@ import cors from "cors"
 import http from "node:http"
 import { Server } from "socket.io"
 import { connectDB } from "./config/db.js"
+import authRoutes from "./routes/auth.routes.js"
 
 const app = express()
 
@@ -11,6 +12,8 @@ app.use(express.json({limit : '16kb'}));
 app.use(cors({
     origin: process.env.CLIENT_ORIGIN
 }))
+
+app.use("/api/auth", authRoutes)
 
 app.get("/health" , (req,res) => {
     res.json({ok : true});
