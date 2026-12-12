@@ -4,6 +4,8 @@ import http from "node:http"
 import { Server } from "socket.io"
 import { connectDB } from "./config/db.js"
 import authRoutes from "./routes/auth.routes.js"
+import roomRoutes from "./routes/room.routes.js"
+import { socketAuth } from "./middleware/socketAuth.middleware.js"
 
 const app = express()
 
@@ -14,6 +16,8 @@ app.use(cors({
 }))
 
 app.use("/api/auth", authRoutes)
+
+app.use("/api/rooms",roomRoutes)
 
 app.get("/health" , (req,res) => {
     res.json({ok : true});
@@ -26,8 +30,11 @@ const io = new Server(httpServer, {
         origin : process.env.CLIENT_ORIGIN
     }
 })
+io.use(socketAuth)
+
 io.on("connection",(socket) => {
     console.log((socket.id), "connected successfully")
+    console.log(socket.user.username, ":",socket.user.id)
 
     socket.on("disconnect", (reason) => {
         console.log((socket.id),"is disconnected",(reason));
