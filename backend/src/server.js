@@ -6,6 +6,7 @@ import { connectDB } from "./config/db.js"
 import authRoutes from "./routes/auth.routes.js"
 import roomRoutes from "./routes/room.routes.js"
 import { socketAuth } from "./middleware/socketAuth.middleware.js"
+import { registerRoomHandlers } from "./sockets/room.socket.js"
 
 const app = express()
 
@@ -33,9 +34,11 @@ const io = new Server(httpServer, {
 io.use(socketAuth)
 
 io.on("connection",(socket) => {
+
     console.log((socket.id), "connected successfully")
     console.log(socket.user.username, ":",socket.user.id)
-
+    registerRoomHandlers(io, socket)
+    
     socket.on("disconnect", (reason) => {
         console.log((socket.id),"is disconnected",(reason));
     })
