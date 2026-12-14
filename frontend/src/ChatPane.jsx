@@ -1,0 +1,368 @@
+import { useEffect, useRef, useState } from "react";
+import { io } from "socket.io-client";
+
+export default function ChatPane({ label, defaultServerUrl }) {
+    const [serverUrl, setServerUrl] = useState(defaultServerUrl);
+    const [authMode, setAuthMode] = useState("login");
+    const [username, setUsername] = useState("");
+    const [email, setEmail] = useState("");
+    const [password, setPassword] = useState("");
+
+    const [token, setToken] = useState(null);
+    const [user, setUser] = useState(null);
+    const [socketStatus, setSocketStatus] = useState("disconnected");
+    const [error, setError] = useState("");
+
+    const [rooms, setRooms] = useState([]);
+    const [newRoomName, setNewRoomName] = useState("");
+    const [joinRoomId, setJoinRoomId] = useState("");
+    const [activeRoom, setActiveRoom] = useState(null);
+
+    const [messages, setMessages] = useState([]);
+    const [draft, setDraft] = useState("");
+
+    const socketRef = useRef(null);
+    const activeRoomIdRef = useRef(null);
+    const messagesEndRef = useRef(null);
+
+    useEffect(() => {
+        activeRoomIdRef.current = activeRoom?._id || null;
+    }, [activeRoom]);
+
+    useEffect(() => {
+        messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    }, [messages]);
+
+    // Connect Socket.io whenever token or serverUrl changes
+    useEffect(() => {
+        if (!token) return;
+
+        setSocketStatus("connecting");
+        const socket = io(serverUrl, {
+            auth: { token }
+        });
+        socketRef.current = socket;
+
+        socket.on("connect", () => {
+            setSocketStatus("connected");
+            setError("");
+            // Re-join active room automatically if socket reconnected
+            if (activeRoomIdRef.current) {
+                socket.emit("room:join", { roomId: activeRoomIdRef.current });
+            }
+        });
+
+        socket.on("disconnect", (reason) => {
+            setSocketStatus(`disconnected (${reason})`);
+        });
+
+        socket.on("connect_error", (err) => {
+            setSocketStatus("error");
+            setError(`Socket error: ${err.message}`);
+        });
+
+        socket.on("message:new", (msg) => {
+            if (msg.roomId !== activeRoomIdRef.current) return;
+            setMessages((prev) => {
+                if (prev.some((m) => m._id === msg._id)) return prev;
+                return [...prev, msg];
+            });
+        });
+
+        return () => {
+            socket.disconnect();
+            socketRef.current = null;
+        };
+    }, [token, serverUrl]);
+
+    async function apiFetch(path, options = {}) {
+        const res = await fetch(`${serverUrl}${path}`, {
+            ...options,
+            headers: {
+                "Content-Type": "application/json",
+                ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                ...(options.headers || {})
+            }
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            throw new Error(data.message || `Request failed (${res.status})`);
+        }
+        return data;
+    }
+
+    async function loadRooms(authToken = token) {
+        const res = await fetch(`${serverUrl}/api/rooms`, {
+            headers: { Authorization: `Bearer ${authToken}` }
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.message || "Failed to load rooms");
+        setRooms(data.rooms || []);
+    }
+
+    async function handleAuth(e) {
+        e.preventDefault();
+        setError("");
+        try {
+            const endpoint = authMode === "register" ? "/api/auth/register" : "/api/auth/login";
+            const body = authMode === "register" ? { username, email, password } : { email, password };
+            const data = await apiFetch(endpoint, {
+                method: "POST",
+                body: JSON.stringify(body)
+            });
+            setToken(data.token);
+            setUser(data.user);
+            await loadRooms(data.token);
+        } catch (err) {
+            setError(err.message);
+        }
+    }
+
+    function handleLogout() {
+        socketRef.current?.disconnect();
+        setToken(null);
+        setUser(null);
+        setRooms([]);
+        setActiveRoom(null);
+        setMessages([]);
+        setSocketStatus("disconnected");
+        setError("");
+    }
+
+    async function handleCreateRoom(e) {
+        e.preventDefault();
+        if (!newRoomName.trim()) return;
+        setError("");
+        try {
+            const data = await apiFetch("/api/rooms", {
+                method: "POST",
+                body: JSON.stringify({ name: newRoomName.trim() })
+            });
+            setNewRoomName("");
+            setRooms((prev) => [data.room, ...prev]);
+            await openRoom(data.room);
+        } catch (err) {
+            setError(err.message);
+        }
+    }
+
+    async function handleJoinRoomById(e) {
+        e.preventDefault();
+        const id = joinRoomId.trim();
+        if (!id) return;
+        setError("");
+        try {
+            const data = await apiFetch(`/api/rooms/${id}/join`, { method: "POST" });
+            setJoinRoomId("");
+            setRooms((prev) => (prev.some((r) => r._id === data.room._id) ? prev : [data.room, ...prev]));
+            await openRoom(data.room);
+        } catch (err) {
+            setError(err.message);
+        }
+    }
+
+    async function openRoom(room) {
+        setError("");
+        setActiveRoom(room);
+        setMessages([]);
+
+        try {
+            const data = await apiFetch(`/api/rooms/${room._id}/messages`);
+            setMessages(data.messages || []);
+
+            socketRef.current?.emit("room:join", { roomId: room._id }, (ack) => {
+                if (!ack?.ok) {
+                    setError(ack?.error || "Failed to join socket room");
+                }
+            });
+        } catch (err) {
+            setError(err.message);
+        }
+    }
+
+    function handleSendMessage(e) {
+        e.preventDefault();
+        if (!activeRoom || !draft.trim()) return;
+        setError("");
+
+        socketRef.current?.emit(
+            "message:send",
+            { roomId: activeRoom._id, content: draft.trim() },
+            (ack) => {
+                if (!ack?.ok) {
+                    setError(ack?.error || "Failed to send message");
+                } else {
+                    setDraft("");
+                }
+            }
+        );
+    }
+
+    return (
+        <section className="pane">
+            <div className="pane-header">
+                <div className="pane-title">
+                    <strong>{label}</strong>
+                    {user && <span className="badge user-badge">@{user.username}</span>}
+                    <span className={`badge status-${socketStatus === "connected" ? "ok" : "off"}`}>
+                        {socketStatus}
+                    </span>
+                </div>
+                <div className="server-row">
+                    <input
+                        className="input small"
+                        value={serverUrl}
+                        onChange={(e) => setServerUrl(e.target.value)}
+                        disabled={Boolean(token)}
+                        title="Backend instance URL"
+                    />
+                    {user && (
+                        <button className="btn secondary" onClick={handleLogout}>
+                            Logout
+                        </button>
+                    )}
+                </div>
+            </div>
+
+            {error && <div className="error-bar">{error}</div>}
+
+            {!user ? (
+                <form className="auth-form" onSubmit={handleAuth}>
+                    <div className="tabs">
+                        <button
+                            type="button"
+                            className={`tab ${authMode === "login" ? "active" : ""}`}
+                            onClick={() => setAuthMode("login")}
+                        >
+                            Login
+                        </button>
+                        <button
+                            type="button"
+                            className={`tab ${authMode === "register" ? "active" : ""}`}
+                            onClick={() => setAuthMode("register")}
+                        >
+                            Register
+                        </button>
+                    </div>
+                    {authMode === "register" && (
+                        <input
+                            className="input"
+                            placeholder="Username"
+                            value={username}
+                            onChange={(e) => setUsername(e.target.value)}
+                            required
+                        />
+                    )}
+                    <input
+                        className="input"
+                        type="email"
+                        placeholder="Email"
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        required
+                    />
+                    <input
+                        className="input"
+                        type="password"
+                        placeholder="Password"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        required
+                    />
+                    <button className="btn primary" type="submit">
+                        {authMode === "register" ? "Create Account" : "Sign In"}
+                    </button>
+                </form>
+            ) : (
+                <div className="workspace">
+                    <aside className="rooms-col">
+                        <form className="inline-form" onSubmit={handleCreateRoom}>
+                            <input
+                                className="input small"
+                                placeholder="New room name"
+                                value={newRoomName}
+                                onChange={(e) => setNewRoomName(e.target.value)}
+                            />
+                            <button className="btn primary small" type="submit">
+                                +
+                            </button>
+                        </form>
+                        <form className="inline-form" onSubmit={handleJoinRoomById}>
+                            <input
+                                className="input small"
+                                placeholder="Join by Room ID"
+                                value={joinRoomId}
+                                onChange={(e) => setJoinRoomId(e.target.value)}
+                            />
+                            <button className="btn secondary small" type="submit">
+                                Join
+                            </button>
+                        </form>
+                        <div className="room-list">
+                            {rooms.length === 0 && <p className="muted">No rooms yet.</p>}
+                            {rooms.map((r) => (
+                                <button
+                                    key={r._id}
+                                    className={`room-item ${activeRoom?._id === r._id ? "active" : ""}`}
+                                    onClick={() => openRoom(r)}
+                                >
+                                    <span># {r.name}</span>
+                                </button>
+                            ))}
+                        </div>
+                    </aside>
+
+                    <div className="chat-col">
+                        {!activeRoom ? (
+                            <div className="empty-chat">Select or create a room to start chatting.</div>
+                        ) : (
+                            <>
+                                <div className="chat-header">
+                                    <strong># {activeRoom.name}</strong>
+                                    <button
+                                        className="btn secondary small"
+                                        onClick={() => navigator.clipboard?.writeText(activeRoom._id)}
+                                        title={activeRoom._id}
+                                    >
+                                        Copy ID
+                                    </button>
+                                </div>
+                                <div className="messages">
+                                    {messages.map((m) => {
+                                        const isMe = m.sender?.id === user.id;
+                                        return (
+                                            <div key={m._id} className={`msg ${isMe ? "me" : ""}`}>
+                                                <div className="msg-meta">
+                                                    <strong>{m.sender?.username || "AI"}</strong>
+                                                    <span>
+                                                        {new Date(m.createdAt).toLocaleTimeString([], {
+                                                            hour: "2-digit",
+                                                            minute: "2-digit"
+                                                        })}
+                                                    </span>
+                                                </div>
+                                                <div className="msg-body">{m.content}</div>
+                                            </div>
+                                        );
+                                    })}
+                                    <div ref={messagesEndRef} />
+                                </div>
+                                <form className="send-form" onSubmit={handleSendMessage}>
+                                    <input
+                                        className="input"
+                                        placeholder="Type a message..."
+                                        value={draft}
+                                        onChange={(e) => setDraft(e.target.value)}
+                                    />
+                                    <button className="btn primary" type="submit">
+                                        Send
+                                    </button>
+                                </form>
+                            </>
+                        )}
+                    </div>
+                </div>
+            )}
+        </section>
+    );
+}

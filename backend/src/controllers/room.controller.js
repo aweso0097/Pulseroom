@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import Room from "../models/room.models.js";
+import Message from "../models/message.models.js";
 
 export const createRoom = async (req, res) => {
     const rawName = req.body?.name;
@@ -70,6 +71,46 @@ export const joinRoom = async (req, res) => {
         return res.status(200).json({ room });
     } catch (err) {
         console.error("joinRoom error:", err);
+        return res.status(500).json({ message: "Internal server error" });
+    }
+};
+
+export const getRoomMessages = async (req, res) => {
+    const { id } = req.params;
+
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+        return res.status(400).json({ message: "Invalid Room Id" });
+    }
+
+    try {
+        const isMember = await Room.exists({ _id: id, members: req.user.id });
+        if (!isMember) {
+            return res.status(403).json({ message: "Not a member of this room" });
+        }
+
+        // Newest 50 first (uses the { roomId: 1, createdAt: -1 } index)
+        const docs = await Message.find({ roomId: id })
+            .sort({ createdAt: -1 })
+            .limit(50)
+            .populate("senderId", "username")
+            .lean();
+
+        // Reverse to chronological order (oldest -> newest) for the chat UI,
+        // and match the exact shape of the live "message:new" event.
+        const messages = docs.reverse().map((doc) => ({
+            _id: doc._id,
+            roomId: doc.roomId,
+            sender: doc.senderId
+                ? { id: doc.senderId._id, username: doc.senderId.username }
+                : null,
+            senderType: doc.senderType,
+            content: doc.content,
+            createdAt: doc.createdAt
+        }));
+
+        return res.status(200).json({ messages });
+    } catch (err) {
+        console.error("getRoomMessages error:", err);
         return res.status(500).json({ message: "Internal server error" });
     }
 };
