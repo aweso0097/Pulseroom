@@ -40,6 +40,38 @@ export function registerRoomHandlers(io,socket) {
         }
     });
 
+    socket.on("room:leave", async(payload,ack) => {
+        const reply = (res) => {
+            if (typeof ack === "function") ack(res);
+        }
+        const {roomId} = payload || {};
+        if(typeof roomId !== "string" || !mongoose.Types.ObjectId.isValid(roomId)) {
+            return reply ({
+                ok : false,
+                error : "Invalid room Id"
+
+            })
+        } 
+        try {
+            const wasInRoom = socket.rooms.has(roomId);
+            if (wasInRoom) {
+                await socket.leave(roomId);
+                console.log(`${socket.user.username}`, "left room", roomId);
+            }
+            return reply({
+                ok: true,
+                roomId
+            });
+        }
+        catch (err) {
+            console.error("room:leave error:", err);
+            return reply({
+                ok: false,
+                error: "Internal server error"
+            });
+        }
+    });
+
     socket.on("message:send",async(payload,ack) => {
         const reply = (res) => {
             if(typeof ack === "function") ack(res);
