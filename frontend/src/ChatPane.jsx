@@ -162,21 +162,45 @@ export default function ChatPane({ label, defaultServerUrl }) {
     }
 
     async function openRoom(room) {
+        const socket = socketRef.current;
+        const prevRoomId = activeRoomIdRef.current;
+        if (prevRoomId === room._id) return;
+
         setError("");
+
+        // Leave the previous socket room so the server stops sending us its events.
+        if (prevRoomId && socket) {
+            socket.emit("room:leave", { roomId: prevRoomId });
+        }
+
+        // Update the ref synchronously (not via useEffect) so live messages that
+        // arrive between join and the next render aren't filtered out.
+        activeRoomIdRef.current = room._id;
         setActiveRoom(room);
         setMessages([]);
 
         try {
-            const data = await apiFetch(`/api/rooms/${room._id}/messages`);
-            setMessages(data.messages || []);
+            // 1) Join FIRST, so no live message can fall into the gap...
+            if (socket) {
+                const ack = await socket.timeout(5000).emitWithAck("room:join", { roomId: room._id });
+                if (!ack?.ok) throw new Error(ack?.error || "Failed to join socket room");
+            }
 
-            socketRef.current?.emit("room:join", { roomId: room._id }, (ack) => {
-                if (!ack?.ok) {
-                    setError(ack?.error || "Failed to join socket room");
-                }
+            // 2) ...THEN fetch history. Any overlap with live messages is deduped below.
+            const data = await apiFetch(`/api/rooms/${room._id}/messages`);
+
+            // User may have switched rooms while we were awaiting — drop stale results.
+            if (activeRoomIdRef.current !== room._id) return;
+
+            setMessages((live) => {
+                const byId = new Map();
+                for (const m of [...(data.messages || []), ...live]) byId.set(m._id, m);
+                return [...byId.values()].sort(
+                    (a, b) => new Date(a.createdAt) - new Date(b.createdAt)
+                );
             });
         } catch (err) {
-            setError(err.message);
+            if (activeRoomIdRef.current === room._id) setError(err.message);
         }
     }
 
