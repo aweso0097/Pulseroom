@@ -2,6 +2,8 @@ import Room from "../models/room.models.js";
 import mongoose from "mongoose";
 import Message from "../models/message.models.js"
 import { appendRecentMessage } from "../services/messageCache.services.js";
+import { getOnlineUsers, markUserOnline, markUserOffline, setUserTyping,
+     clearUserTyping } from "../services/presence.services.js"
 
 export function registerRoomHandlers(io,socket) {
 
@@ -28,12 +30,27 @@ export function registerRoomHandlers(io,socket) {
                     error: "Not a member of this room"
                 })
             }
-            await socket.join(roomId);
-            console.log(`${socket.user.username}`, "joined room", roomId);
-            return reply ({
-                ok : true,
-                roomId
-            })
+            const alreadyInRoom = socket.rooms.has(roomId);
+            if (!alreadyInRoom) {
+                await socket.join(roomId);
+                console.log(`${socket.user.username}`, "joined room", roomId);
+                const { changed, users } = await markUserOnline(roomId, socket.user);
+                if (changed) {
+                    io.to(roomId).emit("presence:update", { roomId, users });
+                }
+                return reply({
+                    ok: true,
+                    roomId,
+                    onlineUsers: users
+                });
+            }
+
+            const users = await getOnlineUsers(roomId);
+            return reply({
+                ok: true,
+                roomId,
+                onlineUsers: users
+            });
         }
         catch(err) {
             console.error("room:join error:", err);
@@ -57,6 +74,20 @@ export function registerRoomHandlers(io,socket) {
             const wasInRoom = socket.rooms.has(roomId);
             if (wasInRoom) {
                 await socket.leave(roomId);
+                if(await clearUserTyping(roomId,socket.user)) {
+                    socket.to(roomId).emit("typing:update",{
+                        roomId,
+                        user:socket.user,
+                        isTyping:false
+                    })
+                }
+                const { changed, users } = await markUserOffline(roomId, socket.user);
+                if (changed) {
+                    io.to(roomId).emit("presence:update", {
+                        roomId,
+                        users
+                    });
+                }
                 console.log(`${socket.user.username}`, "left room", roomId);
             }
             return reply({
@@ -127,12 +158,19 @@ export function registerRoomHandlers(io,socket) {
             content : saved.content,
             createdAt : saved.createdAt
         };
-        io.to(roomId).emit("message:new",broadcastMessage)
-        await appendRecentMessage(roomId,broadcastMessage)
-        return reply ({
-            ok : true,
-            message:broadcastMessage
-        })
+        io.to(roomId).emit("message:new", broadcastMessage);
+        await appendRecentMessage(roomId, broadcastMessage);
+        if (await clearUserTyping(roomId, socket.user)) {
+            socket.to(roomId).emit("typing:update", {
+                roomId,
+                user: socket.user,
+                isTyping: false
+            });
+        }
+        return reply({
+            ok: true,
+            message: broadcastMessage
+        });
         } catch(err) {
             console.error("message:send error:", err);
             return reply ({
@@ -141,5 +179,67 @@ export function registerRoomHandlers(io,socket) {
             })   
         }
     })
+    socket.on("typing:start", async (payload) => {
+        const { roomId } = payload || {};
+        if (
+            typeof roomId !== "string" ||
+            !mongoose.Types.ObjectId.isValid(roomId) ||
+            !socket.rooms.has(roomId)
+        ) {
+            return;
+        }
+        try {
+            await setUserTyping(roomId, socket.user);
+            socket.to(roomId).emit("typing:update", {
+                roomId,
+                user: socket.user,
+                isTyping: true
+            });
+        } catch (err) {
+            console.error("typing:start error:", err);
+        }
+    });
+
+    socket.on("typing:stop", async (payload) => {
+        const { roomId } = payload || {};
+        if (
+            typeof roomId !== "string" ||
+            !mongoose.Types.ObjectId.isValid(roomId) ||
+            !socket.rooms.has(roomId)
+        ) {
+            return;
+        }
+        try {
+            await clearUserTyping(roomId, socket.user);
+            socket.to(roomId).emit("typing:update", {
+                roomId,
+                user: socket.user,
+                isTyping: false
+            });
+        } catch (err) {
+            console.error("typing:stop error:", err);
+        }
+    });
+
+    socket.on("disconnecting", async () => {
+        const joinedRooms = [...socket.rooms].filter((r) => r !== socket.id);
+        try {
+            for (const roomId of joinedRooms) {
+                if (await clearUserTyping(roomId, socket.user)) {
+                    socket.to(roomId).emit("typing:update", {
+                        roomId,
+                        user: socket.user,
+                        isTyping: false
+                    });
+                }
+                const { changed, users } = await markUserOffline(roomId, socket.user);
+                if (changed) {
+                    io.to(roomId).emit("presence:update", { roomId, users });
+                }
+            }
+        } catch (err) {
+            console.error("disconnecting error:", err);
+        }
+    });
 }
 

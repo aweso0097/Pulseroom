@@ -20,10 +20,32 @@ export default function ChatPane({ label, defaultServerUrl }) {
 
     const [messages, setMessages] = useState([]);
     const [draft, setDraft] = useState("");
+    const [onlineUsers, setOnlineUsers] = useState([]);
+    const [typingUsers, setTypingUsers] = useState([]);
 
     const socketRef = useRef(null);
     const activeRoomIdRef = useRef(null);
     const messagesEndRef = useRef(null);
+    const typingTimersRef = useRef(new Map());
+    const isTypingSelfRef = useRef(false);
+    const lastTypingEmitRef = useRef(0);
+    const stopTypingTimerRef = useRef(null);
+
+    function clearRemoteTypingTimers() {
+        for (const timer of typingTimersRef.current.values()) {
+            clearTimeout(timer);
+        }
+        typingTimersRef.current.clear();
+    }
+
+    function resetSelfTyping() {
+        if (stopTypingTimerRef.current) {
+            clearTimeout(stopTypingTimerRef.current);
+            stopTypingTimerRef.current = null;
+        }
+        isTypingSelfRef.current = false;
+        lastTypingEmitRef.current = 0;
+    }
 
     useEffect(() => {
         activeRoomIdRef.current = activeRoom?._id || null;
@@ -48,7 +70,12 @@ export default function ChatPane({ label, defaultServerUrl }) {
             setError("");
             // Re-join active room automatically if socket reconnected
             if (activeRoomIdRef.current) {
-                socket.emit("room:join", { roomId: activeRoomIdRef.current });
+                const roomId = activeRoomIdRef.current;
+                socket.emit("room:join", { roomId }, (ack) => {
+                    if (ack?.ok && activeRoomIdRef.current === roomId) {
+                        setOnlineUsers(ack.onlineUsers || []);
+                    }
+                });
             }
         });
 
@@ -69,7 +96,38 @@ export default function ChatPane({ label, defaultServerUrl }) {
             });
         });
 
+        socket.on("presence:update", ({ roomId, users }) => {
+            if (roomId !== activeRoomIdRef.current) return;
+            setOnlineUsers(users || []);
+        });
+
+        socket.on("typing:update", ({ roomId, user: typer, isTyping }) => {
+            if (roomId !== activeRoomIdRef.current || !typer?.id) return;
+
+            const existingTimer = typingTimersRef.current.get(typer.id);
+            if (existingTimer) {
+                clearTimeout(existingTimer);
+                typingTimersRef.current.delete(typer.id);
+            }
+
+            if (isTyping) {
+                setTypingUsers((prev) =>
+                    prev.some((u) => u.id === typer.id) ? prev : [...prev, typer]
+                );
+                // Auto-clear fallback if sender disconnects or drops without sending typing:stop
+                const timer = setTimeout(() => {
+                    typingTimersRef.current.delete(typer.id);
+                    setTypingUsers((prev) => prev.filter((u) => u.id !== typer.id));
+                }, 5500);
+                typingTimersRef.current.set(typer.id, timer);
+            } else {
+                setTypingUsers((prev) => prev.filter((u) => u.id !== typer.id));
+            }
+        });
+
         return () => {
+            clearRemoteTypingTimers();
+            resetSelfTyping();
             socket.disconnect();
             socketRef.current = null;
         };
@@ -119,12 +177,16 @@ export default function ChatPane({ label, defaultServerUrl }) {
     }
 
     function handleLogout() {
+        clearRemoteTypingTimers();
+        resetSelfTyping();
         socketRef.current?.disconnect();
         setToken(null);
         setUser(null);
         setRooms([]);
         setActiveRoom(null);
         setMessages([]);
+        setOnlineUsers([]);
+        setTypingUsers([]);
         setSocketStatus("disconnected");
         setError("");
     }
@@ -173,17 +235,25 @@ export default function ChatPane({ label, defaultServerUrl }) {
             socket.emit("room:leave", { roomId: prevRoomId });
         }
 
+        clearRemoteTypingTimers();
+        resetSelfTyping();
+
         // Update the ref synchronously (not via useEffect) so live messages that
         // arrive between join and the next render aren't filtered out.
         activeRoomIdRef.current = room._id;
         setActiveRoom(room);
         setMessages([]);
+        setOnlineUsers([]);
+        setTypingUsers([]);
 
         try {
             // 1) Join FIRST, so no live message can fall into the gap...
             if (socket) {
                 const ack = await socket.timeout(5000).emitWithAck("room:join", { roomId: room._id });
                 if (!ack?.ok) throw new Error(ack?.error || "Failed to join socket room");
+                if (activeRoomIdRef.current === room._id) {
+                    setOnlineUsers(ack.onlineUsers || []);
+                }
             }
 
             // 2) ...THEN fetch history. Any overlap with live messages is deduped below.
@@ -204,10 +274,42 @@ export default function ChatPane({ label, defaultServerUrl }) {
         }
     }
 
+    function handleDraftChange(e) {
+        const value = e.target.value;
+        setDraft(value);
+
+        const socket = socketRef.current;
+        const roomId = activeRoomIdRef.current;
+        if (!socket || !roomId) return;
+
+        if (value.trim()) {
+            const now = Date.now();
+            if (!isTypingSelfRef.current || now - lastTypingEmitRef.current > 2000) {
+                socket.emit("typing:start", { roomId });
+                isTypingSelfRef.current = true;
+                lastTypingEmitRef.current = now;
+            }
+            if (stopTypingTimerRef.current) clearTimeout(stopTypingTimerRef.current);
+            stopTypingTimerRef.current = setTimeout(() => {
+                if (activeRoomIdRef.current === roomId && isTypingSelfRef.current) {
+                    socket.emit("typing:stop", { roomId });
+                }
+                isTypingSelfRef.current = false;
+                stopTypingTimerRef.current = null;
+            }, 2500);
+        } else {
+            if (isTypingSelfRef.current) {
+                socket.emit("typing:stop", { roomId });
+            }
+            resetSelfTyping();
+        }
+    }
+
     function handleSendMessage(e) {
         e.preventDefault();
         if (!activeRoom || !draft.trim()) return;
         setError("");
+        resetSelfTyping();
 
         socketRef.current?.emit(
             "message:send",
@@ -351,6 +453,15 @@ export default function ChatPane({ label, defaultServerUrl }) {
                                         Copy ID
                                     </button>
                                 </div>
+                                <div className="presence-bar">
+                                    <span className="presence-dot" />
+                                    <span>
+                                        Online ({onlineUsers.length}):{" "}
+                                        {onlineUsers.length > 0
+                                            ? onlineUsers.map((u) => `@${u.username}`).join(", ")
+                                            : "—"}
+                                    </span>
+                                </div>
                                 <div className="messages">
                                     {messages.map((m) => {
                                         const isMe = m.sender?.id === user.id;
@@ -371,12 +482,18 @@ export default function ChatPane({ label, defaultServerUrl }) {
                                     })}
                                     <div ref={messagesEndRef} />
                                 </div>
+                                {typingUsers.length > 0 && (
+                                    <div className="typing-bar">
+                                        {typingUsers.map((u) => `@${u.username}`).join(", ")}{" "}
+                                        {typingUsers.length === 1 ? "is" : "are"} typing...
+                                    </div>
+                                )}
                                 <form className="send-form" onSubmit={handleSendMessage}>
                                     <input
                                         className="input"
                                         placeholder="Type a message..."
                                         value={draft}
-                                        onChange={(e) => setDraft(e.target.value)}
+                                        onChange={handleDraftChange}
                                     />
                                     <button className="btn primary" type="submit">
                                         Send
