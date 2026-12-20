@@ -1,6 +1,7 @@
 import Room from "../models/room.models.js";
 import mongoose from "mongoose";
 import Message from "../models/message.models.js"
+import { appendRecentMessage } from "../services/messageCache.services.js";
 
 export function registerRoomHandlers(io,socket) {
 
@@ -127,6 +128,7 @@ export function registerRoomHandlers(io,socket) {
             createdAt : saved.createdAt
         };
         io.to(roomId).emit("message:new",broadcastMessage)
+        await appendRecentMessage(roomId,broadcastMessage)
         return reply ({
             ok : true,
             message:broadcastMessage

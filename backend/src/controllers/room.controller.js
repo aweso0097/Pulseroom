@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import Room from "../models/room.models.js";
 import Message from "../models/message.models.js";
+import { getRecentMessages,cacheRecentMessages } from "../services/messageCache.services.js";
 
 export const createRoom = async (req, res) => {
     const rawName = req.body?.name;
@@ -87,6 +88,15 @@ export const getRoomMessages = async (req, res) => {
         if (!isMember) {
             return res.status(403).json({ message: "Not a member of this room" });
         }
+        const cached = await getRecentMessages(id)
+        if(cached !== null) {
+            console.log(`[CACHE HIT] roomId:${id}`);
+            return res.status(200)
+                        .json ({
+                            messages : cached
+                        })
+        }
+        console.log(`[CACHE MISS] room: ${id}`)
 
         // Newest 50 first (uses the { roomId: 1, createdAt: -1 } index)
         const docs = await Message.find({ roomId: id })
@@ -107,7 +117,7 @@ export const getRoomMessages = async (req, res) => {
             content: doc.content,
             createdAt: doc.createdAt
         }));
-
+        await cacheRecentMessages(id, messages);
         return res.status(200).json({ messages });
     } catch (err) {
         console.error("getRoomMessages error:", err);
