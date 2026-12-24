@@ -4,7 +4,7 @@ import Message from "../models/message.models.js"
 import { appendRecentMessage } from "../services/messageCache.services.js";
 import { getOnlineUsers, markUserOnline, markUserOffline, setUserTyping,
      clearUserTyping } from "../services/presence.services.js"
-
+import { extractAiPrompt,runAiStream } from "../services/ai.services.js";
 export function registerRoomHandlers(io,socket) {
 
     socket.on("room:join", async (payload, ack) => {
@@ -166,6 +166,13 @@ export function registerRoomHandlers(io,socket) {
                 user: socket.user,
                 isTyping: false
             });
+        }
+        const aiPrompt = extractAiPrompt(trimmedContent)
+        if(aiPrompt) {
+            runAiStream({io,roomId,prompt:aiPrompt,triggeredBy:socket.user})
+            .catch((err)=>{
+                console.error("runAiStream unhandeled: ",err)
+            })
         }
         return reply({
             ok: true,

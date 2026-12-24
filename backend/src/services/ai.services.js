@@ -1,9 +1,14 @@
 import { redis, isRedisReady } from "../config/redis.js";
 import Message from "../models/message.models.js";
 import { getRecentMessages, appendRecentMessage } from "./messageCache.services.js";
+import { GoogleGenAI } from "@google/genai";
+import mongoose from "mongoose";
 
 const LOCK_TTL_SECONDS = 45;
-const CONTEXT_LIMIT  =20;
+const CONTEXT_LIMIT = 20;
+const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+const MODEL = process.env.GEMINI_MODEL || "gemini-3.1-flash-lite";
+const MAX_CONTENT_LENGTH = 4000;
 
 const aiLockKey = (roomId) => {
     return `room:${roomId}:ai:lock`;
@@ -76,5 +81,91 @@ export const buildRoomContext = async (roomId) => {
     } catch (err) {
         console.warn("buildRoomContext error:", err.message);
         return "";
+    }
+};
+export const runAiStream = async ({ io, roomId, prompt, triggeredBy }) => {
+    const streamObjectId = new mongoose.Types.ObjectId();
+    const streamId = streamObjectId.toString();
+    const locked = await acquireAiLock(roomId, streamId);
+    if (!locked) {
+        io.to(roomId).emit("ai:error", {
+            roomId,
+            streamId,
+            reason: "busy"
+        });
+        return;
+    }
+
+    try {
+        io.to(roomId).emit("ai:start", {
+            roomId,
+            streamId,
+            triggeredBy
+        });
+
+        const context = await buildRoomContext(roomId);
+        const stream = await ai.models.generateContentStream({
+            model: MODEL,
+            contents: `Recent chat:\n${context}\n\nUser question: ${prompt}`,
+            config: {
+                systemInstruction:
+                    "You are PulseRoom's concise, helpful @ai co-pilot in a group chat. Keep answers brief and under 3500 characters."
+            }
+        });
+
+        let fullText = "";
+        for await (const chunk of stream) {
+            const text = chunk.text || "";
+            if (!text) continue;
+            fullText += text;
+            io.to(roomId).emit("ai:chunk", {
+                roomId,
+                streamId,
+                text
+            });
+        }
+
+        const finalContent = fullText.trim().slice(0, MAX_CONTENT_LENGTH);
+        if (!finalContent) {
+            io.to(roomId).emit("ai:error", {
+                roomId,
+                streamId,
+                reason: "empty"
+            });
+            return;
+        }
+
+        const saved = await Message.create({
+            _id: streamObjectId,
+            roomId,
+            senderId: null,
+            senderType: "ai",
+            content: finalContent
+        });
+
+        const aiMessage = {
+            _id: saved._id,
+            roomId: saved.roomId,
+            sender: null,
+            senderType: saved.senderType,
+            content: saved.content,
+            createdAt: saved.createdAt
+        };
+
+        await appendRecentMessage(roomId, aiMessage);
+        io.to(roomId).emit("ai:done", {
+            roomId,
+            streamId,
+            message: aiMessage
+        });
+    } catch (err) {
+        console.error("runAiStream error:", err.message);
+        io.to(roomId).emit("ai:error", {
+            roomId,
+            streamId,
+            reason: "error"
+        });
+    } finally {
+        await releaseAiLock(roomId, streamId);
     }
 };
