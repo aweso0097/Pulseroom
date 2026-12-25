@@ -265,6 +265,49 @@ body {
     color: #bfdbfe;
 }
 
+.msg.ai {
+    align-self: flex-start;
+    background: #2e1065;
+    border: 1px solid #6d28d9;
+}
+
+.msg.ai .msg-meta {
+    color: #ddd6fe;
+    align-items: center;
+}
+
+.msg.ai.streaming {
+    border-style: dashed;
+}
+
+.msg.ai.failed {
+    opacity: 0.7;
+    border-color: #7f1d1d;
+}
+
+.cursor {
+    display: inline-block;
+    margin-left: 1px;
+    animation: blink 1s steps(2, start) infinite;
+}
+
+@keyframes blink {
+    to {
+        visibility: hidden;
+    }
+}
+
+.btn.tiny {
+    padding: 2px 7px;
+    font-size: 11px;
+    margin-left: auto;
+}
+
+.btn.danger {
+    background: #b91c1c;
+    color: #fff;
+}
+
 .msg-body {
     font-size: 14px;
     white-space: pre-wrap;

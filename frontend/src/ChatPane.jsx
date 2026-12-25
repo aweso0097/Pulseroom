@@ -22,6 +22,8 @@ export default function ChatPane({ label, defaultServerUrl }) {
     const [draft, setDraft] = useState("");
     const [onlineUsers, setOnlineUsers] = useState([]);
     const [typingUsers, setTypingUsers] = useState([]);
+    // Live shared AI stream for the active room: { streamId, triggeredBy, text, status, reason }
+    const [aiStream, setAiStream] = useState(null);
 
     const socketRef = useRef(null);
     const activeRoomIdRef = useRef(null);
@@ -53,7 +55,7 @@ export default function ChatPane({ label, defaultServerUrl }) {
 
     useEffect(() => {
         messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-    }, [messages]);
+    }, [messages, aiStream?.text]);
 
     // Connect Socket.io whenever token or serverUrl changes
     useEffect(() => {
@@ -94,6 +96,43 @@ export default function ChatPane({ label, defaultServerUrl }) {
                 if (prev.some((m) => m._id === msg._id)) return prev;
                 return [...prev, msg];
             });
+        });
+
+        socket.on("ai:start", ({ roomId, streamId, triggeredBy }) => {
+            if (roomId !== activeRoomIdRef.current) return;
+            setAiStream({ streamId, triggeredBy, text: "", status: "streaming", reason: null });
+        });
+
+        socket.on("ai:chunk", ({ roomId, streamId, text }) => {
+            if (roomId !== activeRoomIdRef.current) return;
+            setAiStream((prev) => {
+                // Joined mid-stream (missed ai:start): start a bubble from here
+                if (!prev || prev.streamId !== streamId) {
+                    return { streamId, triggeredBy: null, text, status: "streaming", reason: null };
+                }
+                return { ...prev, text: prev.text + text };
+            });
+        });
+
+        socket.on("ai:done", ({ roomId, streamId, message }) => {
+            if (roomId !== activeRoomIdRef.current) return;
+            setMessages((prev) =>
+                prev.some((m) => m._id === message._id) ? prev : [...prev, message]
+            );
+            setAiStream((prev) => (prev?.streamId === streamId ? null : prev));
+        });
+
+        socket.on("ai:error", ({ roomId, streamId, reason }) => {
+            if (roomId !== activeRoomIdRef.current) return;
+            if (reason === "busy") {
+                setError("@ai is already responding in this room. Try again in a moment.");
+                return;
+            }
+            setAiStream((prev) =>
+                prev?.streamId === streamId
+                    ? { ...prev, status: "error", reason }
+                    : { streamId, triggeredBy: null, text: "", status: "error", reason }
+            );
         });
 
         socket.on("presence:update", ({ roomId, users }) => {
@@ -177,6 +216,7 @@ export default function ChatPane({ label, defaultServerUrl }) {
     }
 
     function handleLogout() {
+        setAiStream(null);
         clearRemoteTypingTimers();
         resetSelfTyping();
         socketRef.current?.disconnect();
@@ -237,6 +277,7 @@ export default function ChatPane({ label, defaultServerUrl }) {
 
         clearRemoteTypingTimers();
         resetSelfTyping();
+        setAiStream(null);
 
         // Update the ref synchronously (not via useEffect) so live messages that
         // arrive between join and the next render aren't filtered out.
@@ -303,6 +344,14 @@ export default function ChatPane({ label, defaultServerUrl }) {
             }
             resetSelfTyping();
         }
+    }
+
+    function handleCancelAi() {
+        const roomId = activeRoomIdRef.current;
+        if (!roomId) return;
+        socketRef.current?.emit("ai:cancel", { roomId }, (ack) => {
+            if (!ack?.ok) setError(ack?.error || "Failed to cancel AI");
+        });
     }
 
     function handleSendMessage(e) {
@@ -465,10 +514,14 @@ export default function ChatPane({ label, defaultServerUrl }) {
                                 <div className="messages">
                                     {messages.map((m) => {
                                         const isMe = m.sender?.id === user.id;
+                                        const isAi = m.senderType === "ai";
                                         return (
-                                            <div key={m._id} className={`msg ${isMe ? "me" : ""}`}>
+                                            <div
+                                                key={m._id}
+                                                className={`msg ${isMe ? "me" : ""} ${isAi ? "ai" : ""}`}
+                                            >
                                                 <div className="msg-meta">
-                                                    <strong>{m.sender?.username || "AI"}</strong>
+                                                    <strong>{isAi ? "✨ AI" : m.sender?.username || "Unknown"}</strong>
                                                     <span>
                                                         {new Date(m.createdAt).toLocaleTimeString([], {
                                                             hour: "2-digit",
@@ -480,6 +533,36 @@ export default function ChatPane({ label, defaultServerUrl }) {
                                             </div>
                                         );
                                     })}
+                                    {aiStream && (
+                                        <div className={`msg ai streaming ${aiStream.status === "error" ? "failed" : ""}`}>
+                                            <div className="msg-meta">
+                                                <strong>✨ AI</strong>
+                                                <span>
+                                                    {aiStream.status === "streaming"
+                                                        ? `responding${aiStream.triggeredBy ? ` to @${aiStream.triggeredBy.username}` : ""}...`
+                                                        : aiStream.reason === "cancelled"
+                                                          ? "cancelled"
+                                                          : aiStream.reason === "timeout"
+                                                            ? "timed out"
+                                                            : "failed"}
+                                                </span>
+                                                {aiStream.status === "streaming" && (
+                                                    <button className="btn danger tiny" onClick={handleCancelAi}>
+                                                        Cancel
+                                                    </button>
+                                                )}
+                                                {aiStream.status === "error" && (
+                                                    <button className="btn secondary tiny" onClick={() => setAiStream(null)}>
+                                                        Dismiss
+                                                    </button>
+                                                )}
+                                            </div>
+                                            <div className="msg-body">
+                                                {aiStream.text}
+                                                {aiStream.status === "streaming" && <span className="cursor">▍</span>}
+                                            </div>
+                                        </div>
+                                    )}
                                     <div ref={messagesEndRef} />
                                 </div>
                                 {typingUsers.length > 0 && (
@@ -491,7 +574,7 @@ export default function ChatPane({ label, defaultServerUrl }) {
                                 <form className="send-form" onSubmit={handleSendMessage}>
                                     <input
                                         className="input"
-                                        placeholder="Type a message..."
+                                        placeholder="Type a message... (start with @ai to ask the AI)"
                                         value={draft}
                                         onChange={handleDraftChange}
                                     />
