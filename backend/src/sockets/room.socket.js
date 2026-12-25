@@ -4,7 +4,7 @@ import Message from "../models/message.models.js"
 import { appendRecentMessage } from "../services/messageCache.services.js";
 import { getOnlineUsers, markUserOnline, markUserOffline, setUserTyping,
      clearUserTyping } from "../services/presence.services.js"
-import { extractAiPrompt,runAiStream } from "../services/ai.services.js";
+import { extractAiPrompt,runAiStream,abortLocalAiStream} from "../services/ai.services.js";
 export function registerRoomHandlers(io,socket) {
 
     socket.on("room:join", async (payload, ack) => {
@@ -247,6 +247,31 @@ export function registerRoomHandlers(io,socket) {
         } catch (err) {
             console.error("disconnecting error:", err);
         }
+    });
+    socket.on("ai:cancel",(payload,ack)=> {
+        const reply = (res) => {
+            if(typeof ack === "function")
+                ack(res);
+        }
+        const { roomId } = payload || {};
+        if (
+            typeof roomId !== "string" ||
+            !mongoose.Types.ObjectId.isValid(roomId) ||
+            !socket.rooms.has(roomId)
+        ) {
+            return reply ({
+                ok  :false,
+                error : "error"
+            });
+        }
+        const abortedLocally = abortLocalAiStream(roomId);
+        if(!abortedLocally) {
+            io.serverSideEmit("ai:cancel",roomId)
+        }
+            return reply ({
+                ok : true,
+                roomId
+            })
     });
 }
 

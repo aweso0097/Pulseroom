@@ -9,7 +9,8 @@ import { socketAuth } from "./middleware/socketAuth.middleware.js"
 import { registerRoomHandlers } from "./sockets/room.socket.js"
 import { createAdapter } from "@socket.io/redis-adapter"
 import {connectRedis, closeRedis} from "./config/redis.js"
-import mongoose from "mongoose"
+import mongoose from "mongoose";
+import { abortLocalAiStream } from "./services/ai.services.js"
 
 const app = express()
 
@@ -46,6 +47,9 @@ io.on("connection",(socket) => {
         console.log((socket.id),"is disconnected",(reason));
     })
 })
+io.on("ai:cancel",(roomId) => {
+    abortLocalAiStream(roomId);
+});
 
 const PORT = process.env.PORT || 3001;
 

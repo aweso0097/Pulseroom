@@ -9,12 +9,14 @@ const CONTEXT_LIMIT = 20;
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 const MODEL = process.env.GEMINI_MODEL || "gemini-3.1-flash-lite";
 const MAX_CONTENT_LENGTH = 4000;
+const AI_TIMEOUT_MS = Number(process.env.AI_TIMEOUT_MS) || 30000
+
 
 const aiLockKey = (roomId) => {
     return `room:${roomId}:ai:lock`;
 }
 
-const activeRooms = new Set();
+const activeRooms = new Map();
 
 export const extractAiPrompt = (content) => {
     if(typeof content !== "string") {
@@ -28,7 +30,11 @@ export const extractAiPrompt = (content) => {
 }
 export const acquireAiLock = async(roomId,streamId) => {
     if(activeRooms.has(roomId)) return false;
-    activeRooms.add(roomId);
+    activeRooms.set(roomId,{
+        streamId,
+        controller : null,
+        abortReason : null
+    });
     try {
         if(isRedisReady()) {
         const res = await redis.set(aiLockKey(roomId),streamId,"EX",LOCK_TTL_SECONDS,"NX")
@@ -43,7 +49,9 @@ export const acquireAiLock = async(roomId,streamId) => {
     return true;
 }
 export const releaseAiLock = async(roomId,streamId) => {
-    activeRooms.delete(roomId)
+    if(activeRooms.get(roomId)?.streamId === streamId) {
+        activeRooms.delete(roomId)
+    }
     try {
         if(isRedisReady()) {
             const RELEASE_LUA = `
@@ -96,6 +104,14 @@ export const runAiStream = async ({ io, roomId, prompt, triggeredBy }) => {
         return;
     }
 
+    const controller = new AbortController();
+    const entry = { streamId,controller, abortReason: null };
+    activeRooms.set(roomId, entry);
+    const timer = setTimeout(() => {
+        entry.abortReason = "timeout";
+        controller.abort();
+    }, AI_TIMEOUT_MS);
+
     try {
         io.to(roomId).emit("ai:start", {
             roomId,
@@ -109,7 +125,8 @@ export const runAiStream = async ({ io, roomId, prompt, triggeredBy }) => {
             contents: `Recent chat:\n${context}\n\nUser question: ${prompt}`,
             config: {
                 systemInstruction:
-                    "You are PulseRoom's concise, helpful @ai co-pilot in a group chat. Keep answers brief and under 3500 characters."
+                    "You are PulseRoom's concise, helpful @ai co-pilot in a group chat. Keep answers brief and under 3500 characters.",
+                abortSignal: controller.signal
             }
         });
 
@@ -163,9 +180,17 @@ export const runAiStream = async ({ io, roomId, prompt, triggeredBy }) => {
         io.to(roomId).emit("ai:error", {
             roomId,
             streamId,
-            reason: "error"
+            reason: entry.abortReason === "timeout" ? "timeout" : entry.abortReason === "cancel" ? "cancelled" : "error"
         });
     } finally {
+        clearTimeout(timer);
         await releaseAiLock(roomId, streamId);
     }
+};
+export const abortLocalAiStream = (roomId) => {
+    const entry = activeRooms.get(roomId);
+    if (!entry?.controller) return false;
+    entry.abortReason = "cancel";
+    entry.controller.abort();
+    return true;
 };
