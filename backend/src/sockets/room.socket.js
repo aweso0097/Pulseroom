@@ -4,7 +4,9 @@ import Message from "../models/message.models.js"
 import { appendRecentMessage } from "../services/messageCache.services.js";
 import { getOnlineUsers, markUserOnline, markUserOffline, setUserTyping,
      clearUserTyping } from "../services/presence.services.js"
-import { extractAiPrompt,runAiStream,abortLocalAiStream} from "../services/ai.services.js";
+import { extractAiPrompt, runAiStream, abortLocalAiStream } from "../services/ai.services.js";
+import { checkMessageRateLimit, checkAiRateLimit } from "../services/rateLimiter.services.js";
+
 export function registerRoomHandlers(io,socket) {
 
     socket.on("room:join", async (payload, ack) => {
@@ -140,6 +142,23 @@ export function registerRoomHandlers(io,socket) {
                 error : "Join the room first"
             })
         }
+        const msgLimit = await checkMessageRateLimit(socket.user.id);
+        if (!msgLimit.allowed) {
+            return reply({
+                ok: false,
+                error: `Slow down! Try again in ${msgLimit.retryAfterSec}s.`
+            });
+        }
+        const aiPrompt = extractAiPrompt(trimmedContent);
+        if (aiPrompt) {
+            const aiLimit = await checkAiRateLimit(socket.user.id);
+            if (!aiLimit.allowed) {
+                return reply({
+                    ok: false,
+                    error: `@ai limit reached (4/min). Try again in ${aiLimit.retryAfterSec}s.`
+                });
+            }
+        }
         try {
             const saved = await Message.create ({
             roomId : roomId,
@@ -167,7 +186,6 @@ export function registerRoomHandlers(io,socket) {
                 isTyping: false
             });
         }
-        const aiPrompt = extractAiPrompt(trimmedContent)
         if(aiPrompt) {
             runAiStream({io,roomId,prompt:aiPrompt,triggeredBy:socket.user})
             .catch((err)=>{

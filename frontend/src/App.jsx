@@ -8,8 +8,8 @@ export default function App() {
                 <span className="subtitle">Two-Pane Real-Time Test Client</span>
             </header>
             <main className="grid">
-                <ChatPane label="Pane A" defaultServerUrl="http://localhost:3001" />
-                <ChatPane label="Pane B" defaultServerUrl="http://localhost:3001" />
+                <ChatPane label="Pane A" defaultServerUrl={import.meta.env.VITE_API_URL || "http://localhost:3001"}/>
+                <ChatPane label="Pane B" defaultServerUrl={import.meta.env.VITE_API_URL || "http://localhost:3001"}/>
             </main>
         </div>
     );
